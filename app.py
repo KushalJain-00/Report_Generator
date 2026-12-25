@@ -1,6 +1,6 @@
 """
 RIG — Report Intelligence Generator
-Single-file backend. Run: python app.py
+Local backend. Run: python app.py
 """
 import os
 import sys
@@ -17,7 +17,10 @@ import json
 import logging
 import re
 import time
-import urllib.parse
+import workspace
+import report
+import prompts
+from urllib.parse import urlsplit
 import uuid
 import zipfile
 from io import BytesIO
@@ -25,172 +28,103 @@ from pathlib import Path
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from providers import MODELS, Router, RoutingError, allowed_model, build_pool, free_text_models, local_url
 
 # Frozen (PyInstaller) builds extract to sys._MEIPASS; source runs sit next to this file.
 _BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-VERSION = "1.0.2"  # docx-only + windowed-exe fix + server-side key storage
+VERSION = "1.3.0"
 
 app = FastAPI(title="RIG")
 log = logging.getLogger("rig")
 
-# ── In-memory job store ────────────────────────────────────────
-jobs: dict = {}
-
-# ── LLM providers ──────────────────────────────────────────────
-async def call_ollama(url: str, model: str, prompt: str, system: str, temp: float) -> str:
-    async with httpx.AsyncClient(timeout=300) as c:
-        r = await c.post(f"{url}/api/chat", json={
-            "model": model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-            "stream": False,
-            "options": {"temperature": temp}
-        })
-        r.raise_for_status()
-        return r.json().get("message", {}).get("content", "")
-
-
-async def call_openrouter(key: str, model: str, prompt: str, system: str, temp: float) -> str:
-    async with httpx.AsyncClient(timeout=300) as c:
-        r = await c.post("https://openrouter.ai/api/v1/chat/completions",
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={"model": model, "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": prompt}
-            ], "temperature": temp}
-        )
-        if r.status_code == 429:
-            raise RateLimited("OpenRouter 429")
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"]
-
-
-async def call_gemini(key: str, model: str, prompt: str, system: str, temp: float) -> str:
-    async with httpx.AsyncClient(timeout=300) as c:
-        r = await c.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            headers={"Content-Type": "application/json", "x-goog-api-key": key},
-            json={"contents": [{"parts": [{"text": f"{system}\n\n{prompt}"}]}],
-                  "generationConfig": {"temperature": temp}}
-        )
-        if r.status_code == 429:
-            raise RateLimited("Gemini 429")
-        r.raise_for_status()
-        return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-
-
-async def call_groq(key: str, model: str, prompt: str, system: str, temp: float) -> str:
-    async with httpx.AsyncClient(timeout=300) as c:
-        r = await c.post("https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={"model": model, "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": prompt}
-            ], "temperature": temp}
-        )
-        if r.status_code == 429:
-            raise RateLimited("Groq 429")
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"]
-
-
-class RateLimited(Exception):
-    pass
-
-
-def _redact(msg: str) -> str:
-    return re.sub(r'\?key=[^&\s\'"]+', '', msg)
-
-
-_OLLAMA_HOSTS = {"localhost", "127.0.0.1", "ollama", "host.docker.internal"}
-
-
-def _ollama_ok(url: str) -> bool:
+@app.middleware("http")
+async def private_api(request, call_next):
+    if not request.url.path.startswith("/api/"):
+        return await call_next(request)
+    origin = request.headers.get("origin")
+    if origin and urlsplit(origin).netloc != request.headers.get("host"):
+        return JSONResponse({"error": "Open RIG directly in the local browser."}, 403)
     try:
-        p = urllib.parse.urlparse(url)
-        host = p.hostname
-    except ValueError:
-        return False
-    return p.scheme in ("http", "https") and host in _OLLAMA_HOSTS
+        response = await call_next(request)
+    except Exception:
+        log.exception("Unexpected API failure")
+        return JSONResponse({"error": "RIG could not complete that action. Check report history before starting another run."}, 500)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
-# ── Retry + fallback ───────────────────────────────────────────
-PROVIDERS = ["groq", "openrouter", "gemini", "ollama"]
-_DISPATCH = {"groq": call_groq, "openrouter": call_openrouter, "gemini": call_gemini}
-_cooldowns: dict = {}  # ponytail: in-memory across jobs; server restart clears
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, exc):
+    field = str(exc.errors()[0]["loc"][-1])
+    message = {"documents": "Select between 1 and 45 documents.",
+               "metadata": "Use plain text for all project details."}.get(field)
+    if field.endswith("Keys"):
+        message = "Use up to 50 keys per provider, one per line."
+    return JSONResponse({"error": message or "Invalid request. Refresh RIG and check the form fields."}, 422)
 
 
-def build_pool(llm: dict, order: list, disabled: set, fallback: str = "") -> list:
-    """Entries in dispatch order: user priority first, then the rest of the chain."""
-    order = [p for p in order if p in PROVIDERS]
-    if fallback in PROVIDERS and fallback not in order:
-        order.insert(0, fallback)
-    order += [p for p in PROVIDERS if p not in order]
-    pool = []
-    for prov in order:
-        cfg = llm.get(prov, {})
-        if prov == "ollama":
-            if cfg.get("url"):
-                pool.append({"prov": "ollama", "idx": 0, "key": cfg["url"], "model": cfg.get("model", "llama3"), "url": cfg["url"], "used": 0, "dead": False})
+jobs: dict = {}
+TERMINAL = {"done", "stopped", "error", "partial"}
+
+
+def lookup(job_id):
+    if job_id in jobs:
+        active = jobs[job_id]
+        if active.get("finishedAt", time.time()) >= time.time() - workspace.RETENTION:
+            return active
+        del jobs[job_id]
+    try:
+        job = workspace.restore(job_id)
+    except workspace.STORAGE_ERRORS:
+        return None
+    if job and job["status"] not in TERMINAL:
+        job["status"] = "stopped"
+        job["error"] = "RIG was interrupted. Retry to finish the remaining documents."
+        for i, result in enumerate(job["results"]):
+            if result is None:
+                job["results"][i] = {**job["info"][i], **failed(job["error"])}
+        if all(not r["error"] for r in job["results"]):
+            job.update(status="done", error=None)
+        job["progressMessage"] = job["error"] or "All files recovered."
+    return job
+
+
+@app.get("/api/reports")
+async def reports():
+    warning = ""
+    try:
+        records = workspace.recent()
+    except workspace.STORAGE_ERRORS:
+        records = {}
+        warning = workspace.UNSAVED
+    for record in records.values():
+        if record["status"] not in TERMINAL:
+            record["status"] = "done" if record["successful"] == record["total"] else "stopped"
+    for jid, job in list(jobs.items()):
+        if job.get("finishedAt", time.time()) < time.time() - workspace.RETENTION:
+            del jobs[jid]
         else:
-            for i, k in enumerate(cfg.get("keys", [])):
-                if k and k not in disabled:
-                    pool.append({"prov": prov, "idx": i, "key": k, "model": cfg.get("model", ""), "url": "", "used": 0, "dead": False})
-    return pool
+            records[jid] = workspace.summary(job)
+    items = [{"jobId": jid, **record} for jid, record in records.items()]
+    return {"reports": sorted(items, key=lambda item: -item["createdAt"]), "warning": warning}
 
 
-def _key_status(job, e, state):
-    entry = {"state": state, "used": e["used"]}
-    if state == "cooldown":
-        entry["cooldownLeft"] = max(0, int(_cooldowns.get(e["key"], 0) - time.time()))
-    job["keyStatus"][f"{e['prov']}#{e['idx']}"] = entry
-
-
-async def call_llm(pool: list, job: dict, prompt: str, system: str, temp=0.7) -> tuple[str, str]:
-    """Returns (content, provider_used). Least-used-first over healthy pool."""
-    if not pool:
-        raise Exception("No enabled API keys")
-    errors = []
-    # ponytail: bounded rounds over the whole pool — no per-entry attempt bookkeeping.
-    # 429 → 30s cooldown, 401/403/404 → dead, transient → 5s cooldown (retried next round)
-    for _ in range(5):
-        now = time.time()
-        healthy = sorted((e for e in pool if not e["dead"] and _cooldowns.get(e["key"], 0) <= now),
-                         key=lambda e: e["used"])
-        if not healthy:
-            waits = [t - time.time() for t in (_cooldowns.get(e["key"], 0) for e in pool if not e["dead"])]
-            if not waits:
-                break  # all entries disabled
-            await asyncio.sleep(max(0.2, min(min(waits), 30)))
-            continue
-        for e in healthy:
-            try:
-                if e["prov"] == "ollama":
-                    result = await call_ollama(e["url"], e["model"], prompt, system, temp)
-                else:
-                    result = await _DISPATCH[e["prov"]](e["key"], e["model"], prompt, system, temp)
-                e["used"] += 1
-                _key_status(job, e, "active")
-                return result, e["prov"]
-            except RateLimited:
-                _cooldowns[e["key"]] = time.time() + 30
-                _key_status(job, e, "cooldown")
-                errors.append(f'{e["prov"]} key#{e["idx"]+1}: rate limited (30s cooldown)')
-            except httpx.HTTPStatusError as ex:
-                errors.append(f'{e["prov"]} key#{e["idx"]+1}: {_redact(str(ex))}')
-                if ex.response.status_code in (401, 403, 404):
-                    e["dead"] = True
-                    _key_status(job, e, "disabled")
-            except Exception as ex:
-                errors.append(f'{e["prov"]} key#{e["idx"]+1}: {_redact(str(ex))}')
-                _cooldowns[e["key"]] = time.time() + 5
-        if all(e["dead"] for e in pool):
-            break
-    if all(e["dead"] for e in pool) and errors:
-        errors.append("all keys disabled for this job — re-enable in the key cards")
-    raise Exception(f"All providers failed: {'; '.join(errors[-8:])}")
+@app.delete("/api/reports/{job_id}")
+async def delete_report(job_id: str):
+    if job_id in jobs and jobs[job_id]["status"] not in TERMINAL:
+        return JSONResponse({"error": "Stop generation before deleting this report."}, 409)
+    try:
+        if job_id not in jobs or jobs[job_id]["saveHistory"]:
+            workspace.forget(job_id)
+    except workspace.STORAGE_ERRORS:
+        return JSONResponse({"error": "Could not delete the saved report. Check folder permissions."}, 503)
+    jobs.pop(job_id, None)
+    return {"ok": True}
 
 
 # ── Blueprint generation ───────────────────────────────────────
@@ -208,18 +142,9 @@ def _stub_blueprint(project: dict) -> dict:
     }
 
 
-async def generate_blueprint(pool: list, job: dict, project: dict) -> dict:
-    prompt = f"""You are the master context generator for a set of 44 consulting documents that must all stay factually consistent with your output. Be specific and complete — concrete stakeholders, real milestone names, no empty strings where reasonable data can be inferred from the project.
-
-Project Blueprint for: "{project['name']}"
-Sector: {project['sector']} | Location: {project['geo']} | Client: {project['client']}
-Audience: {project['audience']} | Budget: {project['price']} | Duration: {project['duration']}
-Description: {project['desc']}
-Standards: {project['standards']}
-
-Return ONLY raw JSON with keys: projectTitle, executiveObjective, coreMethodologies(array), primaryLocation, mainStakeholders(array), keyMilestones(array of {{name,duration}}), priceSummary, industryContext, complianceFramework(array)"""
-
-    text, _ = await call_llm(pool, job, prompt, "Generate strict JSON. No markdown.", 0.3)
+async def generate_blueprint(router: Router, project: dict, templates: dict) -> dict | None:
+    messages = prompts.render(project, templates)
+    text, _ = await router.generate(**messages, temp=0.3)
     try:
         text = text.strip()
         try:
@@ -233,7 +158,7 @@ Return ONLY raw JSON with keys: projectTitle, executiveObjective, coreMethodolog
             raise ValueError("blueprint is not a JSON object")
         return data
     except Exception:
-        return _stub_blueprint(project)
+        return None
 
 
 # ── Markdown → DOCX ───────────────────────────────────────────
@@ -260,11 +185,16 @@ def _is_table_sep(row: str) -> bool:
     return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c) for c in cells)
 
 
-def md_to_docx(md: str) -> bytes:
+def md_to_docx(md: str, project=None, name=None) -> bytes:
     from docx import Document
     from docx.shared import Pt
     doc = Document()
+    if project and name:
+        report.style_report(doc, project, name)
     lines = md.splitlines()
+    if project and lines and lines[0].strip().startswith("# "):
+        if lines[0][2:].strip().casefold() in {name.casefold(), project["name"].casefold()}:
+            lines.pop(0)
     i, code = 0, None
     while i < len(lines):
         line = lines[i]
@@ -288,20 +218,25 @@ def md_to_docx(md: str) -> bytes:
                     rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")])
                 i += 1
             if rows:
-                cols = len(rows[0])
+                cols = max(map(len, rows))
+                if cols > 32:
+                    raise ValueError('Table too wide')
                 t = doc.add_table(rows=len(rows), cols=cols)
                 t.style = "Table Grid"
                 for ri, row in enumerate(rows):
+                    cells = t.rows[ri].cells
                     for ci in range(min(len(row), cols)):
-                        p = t.rows[ri].cells[ci].paragraphs[0]
+                        p = cells[ci].paragraphs[0]
                         _add_inline(p, row[ci])
                         if ri == 0:
                             for run in p.runs:
                                 run.bold = True
+                report.style_table(t, rows)
             continue
         m = re.match(r'^(#{1,6})\s+(.*)', line)
         if m:
-            doc.add_heading(m.group(2), level=len(m.group(1)))
+            level = max(1, len(m.group(1)) - int(bool(project)))
+            _add_inline(doc.add_heading(level=level), m.group(2))
         elif re.match(r'^\s*(-{3,}|\*{3,}|_{3,})\s*$', line):
             pass  # horizontal rule — no native docx equivalent, skip
         elif line.lstrip().startswith(">"):
@@ -322,61 +257,38 @@ def md_to_docx(md: str) -> bytes:
 
 
 # ── Single document generation ─────────────────────────────────
-async def generate_document(pool: list, job: dict, project: dict, blueprint: dict, doc: dict) -> dict:
-    bp = blueprint
-    name = doc.get("name", "Document")
-    cat = doc.get("cat", "general")
-    # ponytail: sanitize before try so zip paths can't escape (ZIP slip)
-    safe = re.sub(r'[^A-Za-z0-9 _-]', '', name.replace(" ", "_")).strip()[:80] or "document"
-    cat = re.sub(r'[^A-Za-z0-9_-]', '', cat) or "GENERAL"
-    fname = f"{cat}/{safe}.docx"
-
-    prompt = f"""MASTER CONTEXT (stay factually consistent with this across all documents):
-{json.dumps(bp, ensure_ascii=False)}
-
-Consulting document: "{name}" ({cat}).
-
-PROJECT: {bp.get('projectTitle', project['name'])}
-OBJECTIVE: {bp.get('executiveObjective', project['desc'])}
-LOCATION: {bp.get('primaryLocation', project['geo'])}
-STAKEHOLDERS: {json.dumps(bp.get('mainStakeholders', []))}
-MILESTONES: {json.dumps(bp.get('keyMilestones', []))}
-BUDGET: {json.dumps(bp.get('priceSummary', project['price']))}
-METHODOLOGIES: {json.dumps(bp.get('coreMethodologies', []))}
-
-Language: {project['lang']}. Length: 2000+ words. Format: Markdown.
-Include tables and lists where applicable.
-Professional consulting tone. No placeholders. Full content."""
-
+async def generate_document(router, job, doc):
+    project, length = job["project"], job["length"]
     try:
-        content, used_provider = await call_llm(
-            pool, job, prompt,
-            "Expert consultant. Generate comprehensive markdown documents. No preamble, just the document.",
-            0.7
-        )
+        if "contents" in doc:
+            content, provider = doc["contents"], "local"
+        else:
+            messages = prompts.render(project, job["prompts"], doc=doc, blueprint=job["blueprint"], length=length)
+            content, provider = await router.generate(**messages, temp=0.4)
+        if re.match(r"(?i)^(?:I(?:'m| am) sorry|I cannot (?:assist|provide|generate)|As an AI)", content):
+            return failed("The model declined this document. Check the project description or choose another model.")
+        if doc.get("id") and provider != "local" and len(re.findall(r"\w+", content)) < 30:
+            return {**failed("The model returned fewer than 30 words. The draft was excluded from the ZIP. Choose a different model and retry."),
+                    "hasDraft": True, "markdown": content}
+        docx = await asyncio.to_thread(md_to_docx, content, project, doc['name'])
+        return {"wordCount": len(content.split()), "error": False, "usedProvider": provider,
+                "docx": docx, "markdown": content, "review": report.review_note(content, length) if provider != "local" else ""}
+    except RoutingError as exc:
+        return failed(str(exc))
+    except Exception:
+        log.exception("Document creation failed")
+        if "content" in locals():
+            return {**failed("Word export failed. Copy the draft from the preview, then retry."), "markdown": content, "hasDraft": True}
+        return failed("Generation stopped unexpectedly. Check provider settings and retry.")
 
-        return {
-            "fileName": fname,
-            "docName": name, "category": cat,
-            "docx": md_to_docx(content),
-            "markdown": content,
-            "wordCount": len(content.split()),
-            "error": False, "usedProvider": used_provider
-        }
-    except Exception as e:
-        msg = _redact(str(e))
-        return {
-            "fileName": fname,
-            "docName": name, "category": cat,
-            "docx": None,
-            "markdown": f"# {name}\n\nFailed: {msg}",
-            "wordCount": 0, "error": True, "errorMessage": msg
-        }
+
+def failed(message):
+    return {"wordCount": 0, "error": True, "errorMessage": message, "markdown": "", "docx": None}
 
 
 def _uniq(name: str, seen: set) -> str:
-    if name not in seen:
-        seen.add(name)
+    if name.casefold() not in seen:
+        seen.add(name.casefold())
         return name
     stem, dot, ext = name.rpartition(".")
     if not dot:
@@ -384,185 +296,331 @@ def _uniq(name: str, seen: set) -> str:
     else:
         ext = "." + ext
     n = 2
-    while f"{stem}-{n}{ext}" in seen:
+    while f"{stem}-{n}{ext}".casefold() in seen:
         n += 1
     name = f"{stem}-{n}{ext}"
-    seen.add(name)
+    seen.add(name.casefold())
     return name
 
 
 # ── Job runner ─────────────────────────────────────────────────
-async def run_job(job_id: str, data: dict):
+def doc_info(doc, seen):
+    name = doc["name"]
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", name.replace(" ", "_"))[:80] or "document"
+    category = re.sub(r"[^A-Za-z0-9_-]", "", doc["cat"])[:48] or "GENERAL"
+    reserved = r"(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])"
+    if re.fullmatch(reserved, safe):
+        safe = "_" + safe
+    if re.fullmatch(reserved, category):
+        category = "_" + category
+    return {"docName": name, "category": category, "fileName": _uniq(f"{category}/{safe}.docx", seen)}
+
+
+def completed(job):
+    return [r for r in job["results"] if r is not None]
+
+
+async def run_job(job_id, pool):
     job = jobs[job_id]
-    pool = data["pool"]
-    project = data["project"]
-    docs = data["docs"]
-    job["total"] = len(docs)
-    log.info("job %s started: %d docs, pool=%d", job_id, len(docs), len(pool))
-
+    job["task"] = asyncio.current_task()
     try:
-        # Step 1: Blueprint
-        job["status"] = "generating_blueprint"
-        job["progressMessage"] = "Generating project blueprint..."
-        try:
-            blueprint = await generate_blueprint(pool, job, project)
-        except Exception:
-            blueprint = _stub_blueprint(project)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=10)) as client:
+            router = Router(pool, job, client)
+            if job["blueprint"] is None:
+                job.update(status="generating_blueprint", progressMessage="Preparing the shared project blueprint…")
+                try:
+                    job["blueprint"] = await generate_blueprint(router, job["project"], job["prompts"])
+                except RoutingError:
+                    job["blueprint"] = None
+                if not job["blueprint"]:
+                    job["blueprint"] = _stub_blueprint(job["project"])
+                    job["notice"] = "The shared outline was unavailable. Documents use your project details. Check consistency before sharing."
 
-        # Step 2: Documents — concurrent, results appended in docs order
-        zip_buffer = BytesIO()
-        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            job["status"] = "generating"
-            job["progressMessage"] = f"Generating {len(docs)} documents..."
-            sem = asyncio.Semaphore(min(max(len(pool), 1), 8))
-            events = [asyncio.Event() for _ in docs]
-            seen: set = set()
+            job.update(status="generating", progressMessage="Writing documents…")
+            workspace.checkpoint(job_id, job)
+            indices = [i for i, doc in enumerate(job["docs"]) if "contents" in doc]
+            pending = iter(i for i, result in enumerate(job["results"]) if result is None and i not in indices)
 
-            async def worker(i: int, doc: dict):
-                async with sem:
-                    result = await generate_document(pool, job, project, blueprint, doc)
-                if i:
-                    await events[i - 1].wait()
-                if result["docx"]:
-                    zf.writestr(_uniq(result["fileName"], seen), result["docx"])
-                job["results"].append({
-                    "docName": result["docName"],
-                    "fileName": result["fileName"],
-                    "wordCount": result["wordCount"],
-                    "error": result["error"],
-                    "usedProvider": result.get("usedProvider", ""),
-                    "errorMessage": result.get("errorMessage", ""),
-                    "markdown": result["markdown"],
-                    "category": result["category"]
-                })
-                job["current"] = i + 1
-                job["progressMessage"] = f"[{i+1}/{len(docs)}] Generated: {result['docName']}"
-                events[i].set()
+            async def worker():
+                for i in pending:
+                    doc = job["docs"][i]
+                    job["writing"][i] = doc["name"]
+                    result = await generate_document(router, job, doc)
+                    job["results"][i] = {**job["info"][i], **result}
+                    job["writing"].pop(i, None)
+                    workspace.checkpoint(job_id, job, [i])
+                    action = "Failed" if result["error"] else "Generated"
+                    job["progressMessage"] = f"{action} — {doc['name']}"
 
-            await asyncio.gather(*(worker(i, d) for i, d in enumerate(docs)))
+            workers = [asyncio.create_task(worker()) for _ in range(min(len(pool), len(job["docs"]), 8))]
+            try:
+                await asyncio.gather(*workers)
+            finally:
+                for task in workers:
+                    task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
 
-        job["zipBytes"] = zip_buffer.getvalue()
-        job["status"] = "done"
-        ok = sum(1 for r in job["results"] if not r["error"])
-        job["progressMessage"] = f"Complete! {ok}/{len(docs)} documents generated"
-        log.info("job %s done: %d/%d ok", job_id, ok, len(docs))
-
-    except Exception as e:
-        log.exception("job %s failed", job_id)
-        job["status"] = "error"
-        msg = _redact(str(e))
-        job["progressMessage"] = f"Fatal error: {msg}"
-        job["error"] = msg
+            for i in indices:
+                if any(r["error"] for r in completed(job)):
+                    result = failed("The index will be created when the remaining files are ready.")
+                else:
+                    result = await generate_document(router, job, job["docs"][i])
+                job["results"][i] = {**job["info"][i], **result}
+    except asyncio.CancelledError:
+        job["error"] = "Generation stopped. Retry to finish the remaining documents."
+    except Exception:
+        log.exception("Job %s failed", job_id)
+        job["error"] = "Generation interrupted. Retry the remaining documents."
+    finally:
+        job.pop("task", None)
+        for i, result in enumerate(job["results"]):
+            if result is None:
+                job["results"][i] = {**job["info"][i], **failed(job["error"] or "Interrupted")}
+        ok = sum(not r["error"] for r in job["results"])
+        total = len(job["results"])
+        job["status"] = "done" if ok == total else "partial" if ok else "error"
+        if job.get("stopRequested") and ok < total:
+            job["status"] = "stopped"
+        if not ok and not job["error"]:
+            job["error"] = job["results"][0]["errorMessage"]
+        job["progressMessage"] = f"{ok} of {total} documents ready"
+        job["finishedAt"] = time.time()
+        job["writing"].clear()
+        workspace.checkpoint(job_id, job, range(total))
 
 
 # ── API routes ─────────────────────────────────────────────────
-class GenerateRequest(BaseModel):
-    provider: str = "groq"
+class Draft(BaseModel):
+    metadata: dict[str, str] = Field(default_factory=dict)
+    documents: list[dict] = Field(default_factory=list, max_length=45)
+    length: str = "full"
+    prompts: dict[str, str] = Field(default_factory=dict, max_length=60)
+
+
+def prepare_draft(req: Draft):
+    if not req.documents or req.length not in ("concise", "full"):
+        raise ValueError("Choose documents and a valid length.")
+    prompts.validate(req.prompts)
+    project = prompts.project_from(req.metadata)
+    docs, info, seen = [], [], set()
+    for doc in req.documents:
+        if not isinstance(doc.get("name"), str) or not doc["name"].strip():
+            raise ValueError("Each document needs a name.")
+        notes = doc.get("notes", "")
+        if not isinstance(notes, str) or len(notes) > 3000:
+            raise ValueError("Keep instructions for each document within 3,000 characters.")
+        cleaned = {"id": str(doc.get("id", "")), "name": doc["name"].strip(), "cat": str(doc.get("cat", "general")),
+                   "tip": str(doc.get("tip", "")), "notes": notes.strip()}
+        docs.append(cleaned)
+        info.append(doc_info(cleaned, seen))
+    for doc in docs:
+        if doc["id"] == "tableofcontent" and len(docs) > 1:
+            use_model = doc["notes"] or "guide.tableofcontent" in req.prompts
+            doc["index" if use_model else "contents"] = "\n\n".join(
+                f"{i}. **{item['docName']}** — `{item['fileName']}`"
+                for i, item in enumerate(info, 1))
+    relevant = {"category." + d["cat"] for d in docs} | {"guide." + d["id"] for d in docs}
+    custom = {k: v for k, v in req.prompts.items() if "." not in k or k in relevant}
+    return {"project": project, "docs": docs, "info": info, "results": [None] * len(docs),
+            "blueprint": None, "length": req.length, "prompts": custom}
+
+
+@app.get("/api/prompts")
+async def prompt_templates():
+    return {"defaults": prompts.DEFAULTS, "slots": prompts.SLOTS}
+
+
+@app.post("/api/prompts/preview")
+async def preview_prompts(req: Draft, document: int = -1):
+    try:
+        job = prepare_draft(req)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, 400)
+    if not -1 <= document < len(job["docs"]):
+        return JSONResponse({"error": "Choose a document to preview."}, 400)
+    doc = None if document == -1 else job["docs"][document]
+    if doc and "contents" in doc:
+        return {"system": "Local index. No AI request is needed.", "prompt": doc["contents"]}
+    return prompts.render(job["project"], job["prompts"], doc=doc, length=job["length"])
+
+
+@app.get("/api/reports/{job_id}/draft")
+async def report_draft(job_id: str):
+    job = lookup(job_id)
+    if not job:
+        return JSONResponse({"error": "Report unavailable. Check report history."}, 404)
+    return {"metadata": job["project"], "length": job["length"], "prompts": job.get("prompts", {}),
+            "documents": [{"id": d.get("id", ""), "notes": d.get("notes", "")} for d in job["docs"]],
+            "saveHistory": job["saveHistory"]}
+
+
+class GenerateRequest(Draft):
+    provider: str = "openrouter"
     ollamaUrl: str = ""
-    ollamaModel: str = "llama3"
-    groqKeys: list[str] = []
-    groqModel: str = "qwen/qwen3.8-27b"
-    openrouterKeys: list[str] = []
-    openrouterModel: str = "meta-llama/llama-3-8b-instruct:free"
-    geminiKeys: list[str] = []
-    geminiModel: str = "gemini-2.5-flash"
-    metadata: dict = {}
-    documents: list[dict] = []
+    ollamaModel: str = MODELS["ollama"][0]
+    groqKeys: list[str] = Field(default_factory=list, max_length=50)
+    groqModel: str = MODELS["groq"][0]
+    openrouterKeys: list[str] = Field(default_factory=list, max_length=50)
+    openrouterModel: str = MODELS["openrouter"][0]
+    geminiKeys: list[str] = Field(default_factory=list, max_length=50)
+    geminiModel: str = MODELS["gemini"][0]
     providerOrder: list[str] = []
     disabledKeys: list[str] = []
+    retryOf: str = ""
+    saveHistory: bool = False
+    savedProviders: list[str] = []
+    requestId: uuid.UUID | None = None
 
 
 @app.post("/api/generate")
 async def start_generation(req: GenerateRequest, bg: BackgroundTasks):
-    for old in [k for k, v in jobs.items() if time.time() - v.get("createdAt", 0) > 3600]:
-        del jobs[old]
-    req.documents = req.documents[:45]
+    for old, job in list(jobs.items()):
+        if job.get("finishedAt", time.time()) < time.time() - 6 * 3600:
+            del jobs[old]
+    job_id = str(req.requestId or uuid.uuid4())
+    if job_id in jobs or (req.requestId and req.saveHistory and lookup(job_id)):
+        return {"jobId": job_id}
+    if req.savedProviders:
+        try:
+            saved = workspace.read_keys()
+        except workspace.STORAGE_ERRORS:
+            return JSONResponse({"error": "Could not read saved keys. Check your user profile and try again."}, 503)
+        for prov in req.savedProviders:
+            if prov in workspace.CLOUD:
+                keys = [key if workspace.key_id(key) not in saved["paused"] else "" for key in saved[prov]]
+                setattr(req, prov + "Keys", keys)
+    try:
+        pool = build_pool(req)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, 400)
 
-    meta = req.metadata
-    project = {
-        "name": meta.get("name", "Unnamed"),
-        "sector": meta.get("sector", "General"),
-        "geo": meta.get("geo", "N/A"),
-        "client": meta.get("client", "N/A"),
-        "audience": meta.get("audience", "N/A"),
-        "desc": meta.get("desc", ""),
-        "standards": meta.get("standards", "N/A"),
-        "price": meta.get("price", "N/A"),
-        "duration": meta.get("duration", "N/A"),
-        "lang": meta.get("lang", "English"),
-    }
+    if req.retryOf:
+        original = lookup(req.retryOf)
+        if not original:
+            return JSONResponse({"error": "Previous package expired. Start a new package."}, 404)
+        if original["status"] not in {"partial", "error", "stopped"}:
+            return JSONResponse({"error": "No failed documents to retry."}, 409)
+        # Reuse the original facts, filenames, blueprint and completed files, never old credentials.
+        job = {k: original[k] for k in ("project", "docs", "info", "blueprint", "length", "notice")}
+        job["prompts"] = original.get("prompts", {})
+        req.saveHistory = original["saveHistory"]
+        if job["notice"] and not any(not r["error"] for r in original["results"]):
+            job.update(blueprint=None, notice="")
+        job["results"] = [None if r["error"] else r for r in original["results"]]
+    else:
+        if "name" in req.metadata and not req.metadata["name"].strip():
+            return JSONResponse({"error": "Enter a project name before continuing."}, 400)
+        try:
+            job = prepare_draft(req)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, 400)
 
-    llm = {
-        "ollama": {"url": req.ollamaUrl if _ollama_ok(req.ollamaUrl) else "", "model": req.ollamaModel},
-        "groq": {"keys": req.groqKeys, "model": req.groqModel},
-        "openrouter": {"keys": req.openrouterKeys, "model": req.openrouterModel},
-        "gemini": {"keys": req.geminiKeys, "model": req.geminiModel},
-    }
-    pool = build_pool(llm, req.providerOrder, set(req.disabledKeys), fallback=req.provider)
-    if not pool:
-        return JSONResponse({"error": "No enabled API keys — add or re-enable keys first"}, 400)
-
-    job_id = str(uuid.uuid4())
-    jobs[job_id] = {
-        "status": "queued",
-        "progressMessage": "Starting...",
-        "total": len(req.documents),
-        "current": 0,
-        "results": [],
-        "zipBytes": None,
-        "error": None,
-        "keyStatus": {},
-        "createdAt": time.time(),
-    }
-
-    bg.add_task(run_job, job_id, {"project": project, "docs": req.documents, "pool": pool})
+    job.setdefault("notice", "")
+    job.update(status="queued", progressMessage="Starting…", error=None, keyStatus={}, writing={},
+               createdAt=time.time(), saveHistory=req.saveHistory, storageWarning="")
+    workspace.checkpoint(job_id, job, range(len(job["docs"])))
+    jobs[job_id] = job
+    bg.add_task(run_job, job_id, pool)
     return {"jobId": job_id}
+
+
+@app.post("/api/stop/{job_id}")
+async def stop_job(job_id: str):
+    job = lookup(job_id)
+    if not job:
+        return JSONResponse({"error": "Job not found"}, 404)
+    if job.get("task") and not job.get("stopRequested"):
+        job["stopRequested"] = True
+        job["task"].cancel()
+    return {"status": job["status"]}
 
 
 @app.get("/api/status/{job_id}")
 async def get_status(job_id: str):
-    job = jobs.get(job_id)
+    job = lookup(job_id)
     if not job:
         return JSONResponse({"error": "Job not found"}, 404)
+    results = completed(job)
+    statuses = {}
+    for key, entry in job["keyStatus"].items():
+        statuses[key] = {**entry, "cooldownLeft": max(0, int(entry["retryAt"] - time.time()))}
     return {
-        "status": job["status"],
-        "progressMessage": job["progressMessage"],
-        "total": job["total"],
-        "current": job["current"],
-        "results": [{k: v for k, v in r.items() if k != "markdown"} for r in job["results"]],
-        "error": job["error"],
-        "keyStatus": job.get("keyStatus", {}),
+        **workspace.summary(job), "progressMessage": job["progressMessage"],
+        "notice": job["notice"], "storageWarning": job["storageWarning"],
+        "writing": list(job.get("writing", {}).values()), "length": job["length"],
+        "saveHistory": job["saveHistory"],
+        "total": len(job["docs"]), "current": len(results),
+        "successful": sum(not r["error"] for r in results),
+        "results": [{k: v for k, v in r.items() if k not in {"markdown", "docx"}} for r in results],
+        "error": job["error"], "keyStatus": statuses,
     }
 
 
 @app.get("/api/document/{job_id}/{index}")
 async def get_document(job_id: str, index: int):
-    job = jobs.get(job_id)
-    if not job or index < 0 or index >= len(job["results"]):
+    job = lookup(job_id)
+    results = completed(job) if job else []
+    if index < 0 or index >= len(results):
         return JSONResponse({"error": "Not found"}, 404)
-    r = job["results"][index]
-    return {
-        "docName": r["docName"],
-        "markdown": r["markdown"],
-        "wordCount": r["wordCount"],
-        "error": r["error"],
-        "errorMessage": r.get("errorMessage", ""),
-        "category": r["category"],
-    }
+    return {k: v for k, v in results[index].items() if k != "docx"}
+
+
+@app.get("/api/word/{job_id}/{index}")
+async def word_file(job_id: str, index: int):
+    job = lookup(job_id)
+    results = completed(job) if job else []
+    if not 0 <= index < len(results) or not results[index]["docx"]:
+        return JSONResponse({"error": "This Word file is not available. Retry the document."}, 404)
+    r = results[index]
+    return Response(content=r["docx"],
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": 'attachment; filename="' + r["fileName"].split("/")[-1] + '"'})
+
+
+def make_zip(results):
+    buf = BytesIO()
+    # Word files are already compressed.
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as archive:
+        for r in results:
+            archive.writestr(r["fileName"], r["docx"])
+    return buf.getvalue()
 
 
 @app.get("/api/download/{job_id}")
 async def download(job_id: str):
-    job = jobs.get(job_id)
+    job = lookup(job_id)
     if not job:
         return JSONResponse({"error": "Job not found"}, 404)
-    if not job["zipBytes"]:
-        return JSONResponse({"error": "Not ready"}, 400)
-    return Response(
-        content=job["zipBytes"],
-        media_type="application/zip",
-        headers={"Content-Disposition": "attachment; filename=RIG_Report_Package.zip"}
-    )
+    results = [r for r in completed(job) if r["docx"]]
+    if not results:
+        return JSONResponse({"error": "No Word documents ready yet."}, 409)
+    return Response(content=await asyncio.to_thread(make_zip, results), media_type="application/zip",
+                    headers={"Content-Disposition": "attachment; filename=RIG_Report_Package.zip",
+                             "Cache-Control": "no-store"})
+
+
+@app.get("/api/models/{provider}")
+async def get_models(provider: str, url: str = ""):
+    if provider not in MODELS:
+        return JSONResponse({"error": "Unknown provider"}, 404)
+    if provider == "ollama" and not local_url(url):
+        return JSONResponse({"error": "Use a local Ollama URL."}, 400)
+    try:
+        if provider in ("openrouter", "ollama"):
+            async with httpx.AsyncClient(timeout=6) as client:
+                if provider == "openrouter":
+                    response = await client.get("https://openrouter.ai/api/v1/models")
+                    response.raise_for_status()
+                    return {"models": free_text_models(response.json())}
+                response = await client.get(f"{url.rstrip('/')}/api/tags")
+                response.raise_for_status()
+                models = [item["name"] for item in response.json()["models"]
+                          if not item.get("remote_host") and allowed_model("ollama", item["name"])]
+                if models:
+                    return {"models": models}
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return {"models": MODELS[provider], "fallback": provider in ("openrouter", "ollama")}
 
 
 @app.get("/health")
@@ -570,30 +628,25 @@ async def health():
     return {"ok": True, "v": VERSION}
 
 
-# ── Persistent API keys (~/.rig_keys.json) ────────────────────
-KEYS_FILE = Path.home() / ".rig_keys.json"
-
-
 @app.get("/api/keys")
 async def get_keys():
     try:
-        data = json.loads(KEYS_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+        return workspace.key_cards(workspace.read_keys())
+    except workspace.STORAGE_ERRORS:
+        return JSONResponse({"error": "Cannot read .rig_keys.json. Check the file and its permissions. Existing keys have been preserved."}, 503)
 
 
 @app.post("/api/keys")
 async def put_keys(req: dict):
-    data = {}
-    for prov in ("groq", "openrouter", "gemini"):
-        v = req.get(prov)
-        data[prov] = ([str(k)[:256] for k in v if isinstance(k, str) and k.strip()][:50]
-                      if isinstance(v, list) else [])
-    url = req.get("ollamaUrl", "")
-    data["ollamaUrl"] = str(url)[:512] if isinstance(url, str) else ""
-    KEYS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    return {"ok": True}
+    try:
+        data = workspace.read_keys()
+        try:
+            workspace.change_keys(data, req)
+        except ValueError as err:
+            return JSONResponse({"error": str(err)}, 400)
+        return workspace.key_cards(data)
+    except workspace.STORAGE_ERRORS:
+        return JSONResponse({"error": "Could not save keys. Check free disk space and access to your home folder."}, 503)
 
 
 # ── Serve frontend ─────────────────────────────────────────────
@@ -613,19 +666,40 @@ def _free_port(preferred: int = 8000, tries: int = 11) -> int:
                 return port
             except OSError:
                 continue
-    return preferred
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 if __name__ == "__main__":
     import uvicorn
+    if "--self-test" in sys.argv:
+        from docx import Document
+        sample = Document(BytesIO(md_to_docx(
+            "## Scope\n\n| Task | Owner |\n| --- | --- |\n| Review | Lead |",
+            {"name": "Project"}, "Report")))
+        assert sample.paragraphs[0].text == "Report"
+        assert sample.tables[0].cell(1, 0).text == "Review"
+        assert (_BASE / "assets/js/app.js").is_file()
+        sys.exit(0)
     port = int(os.environ.get("PORT", 0)) or _free_port()
     host = os.environ.get("HOST", "127.0.0.1")
-    if getattr(sys, "frozen", False):
-        # Windowed exe: no console — open the browser ourselves.
+    print(f"\n  RIG — Report Intelligence Generator\n  http://localhost:{port}\n")
+    if getattr(sys, "frozen", False) or "--open-browser" in sys.argv:
         import threading
         import webbrowser
-        threading.Timer(1.5, lambda: webbrowser.open(f"http://localhost:{port}")).start()
-    else:
-        print("\n  RIG — Report Intelligence Generator")
-        print(f"  http://localhost:{port}\n")
+
+        def open_when_ready():
+            import socket
+            for _ in range(80):
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                        break
+                except OSError:
+                    time.sleep(0.15)
+            else:
+                return
+            webbrowser.open(f"http://localhost:{port}")
+
+        threading.Thread(target=open_when_ready, daemon=True).start()
     uvicorn.run(app, host=host, port=port)

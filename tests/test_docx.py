@@ -39,7 +39,7 @@ Final paragraph.
 """
 
 
-def main():
+def test_conversion():
     data = md_to_docx(SAMPLE)
     assert data[:2] == b"PK", "docx is a zip container"
 
@@ -88,4 +88,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    test_conversion()

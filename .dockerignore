@@ -8,3 +8,5 @@ rig
 outputs
 .env
 *.md
+dist
+build
